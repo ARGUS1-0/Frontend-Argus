@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { afterEach, test } from "node:test";
+import { createServer } from "node:http";
+import { test, type TestContext } from "node:test";
 
 import {
   createImportThreatFeed,
@@ -10,25 +11,63 @@ import {
   validateFeedUrl,
 } from "../src/modules/vulnerabilities/application/import-threat-feed";
 import type { FeedAdvisory } from "../src/modules/vulnerabilities/domain/vulnerability";
-import { HttpVulnerabilityRepository } from "../src/modules/vulnerabilities/infrastructure/http-vulnerability.repository";
+import {
+  ApiError,
+  HttpVulnerabilityRepository,
+} from "../src/modules/vulnerabilities/infrastructure/http-vulnerability.repository";
 import { MockVulnerabilityRepository } from "../src/modules/vulnerabilities/infrastructure/mock-vulnerability.repository";
 
-const originalFetch = globalThis.fetch;
+async function startFeedServer(
+  t: TestContext,
+  status: number,
+  responseBody: unknown,
+) {
+  const calls: {
+    url: string | undefined;
+    method: string | undefined;
+    contentType: string | undefined;
+    body: string;
+  }[] = [];
 
-afterEach(() => {
-  globalThis.fetch = originalFetch;
-});
+  const server = createServer(async (request, response) => {
+    request.setEncoding("utf8");
+    let body = "";
 
-function stubFetch(status: number, body: unknown) {
-  const calls: { url: string; init: RequestInit }[] = [];
-  globalThis.fetch = (async (url: string, init: RequestInit) => {
-    calls.push({ url, init });
-    return new Response(JSON.stringify(body), {
-      status,
-      headers: { "Content-Type": "application/json" },
+    for await (const chunk of request) {
+      body += chunk;
+    }
+
+    calls.push({
+      url: request.url,
+      method: request.method,
+      contentType: request.headers["content-type"],
+      body,
     });
-  }) as typeof fetch;
-  return calls;
+
+    response.writeHead(status, { "Content-Type": "application/json" });
+    response.end(JSON.stringify(responseBody));
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+
+  t.after(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+        server.closeAllConnections();
+      }),
+  );
+
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+
+  return { baseUrl: `http://127.0.0.1:${address.port}`, calls };
 }
 
 function advisory(overrides: Partial<FeedAdvisory>): FeedAdvisory {
@@ -62,7 +101,7 @@ test("solo se aceptan URLs http(s) sin credenciales", () => {
   assert.ok(validateFeedUrl("https://user:pass@example.com/feed.xml"));
 });
 
-test("leer un feed manda la URL al backend como JSON", async () => {
+test("leer un feed manda la URL al backend como JSON", async (t) => {
   const result = {
     feedTitle: "SecIntel",
     feedUrl: DEFAULT_FEED_URL,
@@ -73,30 +112,44 @@ test("leer un feed manda la URL al backend como JSON", async () => {
     suspicious: 9,
     knownExploited: 1,
   };
-  const calls = stubFetch(200, result);
-  const repository = new HttpVulnerabilityRepository("http://localhost:8081", async () => "token-123");
+  const { baseUrl, calls } = await startFeedServer(t, 200, result);
+  const repository = new HttpVulnerabilityRepository(baseUrl, async () => "token-123");
 
-  assert.deepEqual(await createImportThreatFeed(repository)(` ${DEFAULT_FEED_URL} `), result);
-  assert.equal(calls[0].url, "http://localhost:8081/api/v1/feeds/import");
-  assert.equal(calls[0].init.method, "POST");
-  assert.deepEqual(JSON.parse(calls[0].init.body as string), { url: DEFAULT_FEED_URL });
+  assert.deepEqual(
+    await createImportThreatFeed(repository)(` ${DEFAULT_FEED_URL} `),
+    result,
+  );
+  assert.equal(calls.length, 1);
+
+  const [call] = calls;
+  assert.equal(call.url, "/api/v1/feeds/import");
+  assert.equal(call.method, "POST");
+  assert.match(call.contentType ?? "", /^application\/json(?:;|$)/i);
+  assert.deepEqual(JSON.parse(call.body), { url: DEFAULT_FEED_URL });
 });
 
-test("el error del backend (dominio no permitido) llega en español", async () => {
-  stubFetch(400, { error: "El dominio evil.example no está en la lista de feeds permitidos" });
-  const repository = new HttpVulnerabilityRepository("http://localhost:8081", async () => "token-123");
+test("el error del backend (dominio no permitido) llega en español", async (t) => {
+  const message = "El dominio evil.example no está en la lista de feeds permitidos";
+  const { baseUrl } = await startFeedServer(t, 400, { error: message });
+  const repository = new HttpVulnerabilityRepository(baseUrl, async () => "token-123");
 
   await assert.rejects(
     createImportThreatFeed(repository)("https://evil.example/feed.xml"),
-    /no está en la lista/,
+    (error: unknown) =>
+      error instanceof ApiError &&
+      error.status === 400 &&
+      error.message === message,
   );
 });
 
-test("una URL inválida no llega al backend", async () => {
-  const calls = stubFetch(200, {});
-  const repository = new HttpVulnerabilityRepository("http://localhost:8081", async () => "token-123");
+test("una URL inválida no llega al backend", async (t) => {
+  const { baseUrl, calls } = await startFeedServer(t, 200, {});
+  const repository = new HttpVulnerabilityRepository(baseUrl, async () => "token-123");
 
-  await assert.rejects(createImportThreatFeed(repository)("ftp://example.com/f.xml"), /http/);
+  await assert.rejects(
+    createImportThreatFeed(repository)("ftp://example.com/f.xml"),
+    /http/,
+  );
   assert.equal(calls.length, 0);
 });
 
@@ -123,7 +176,10 @@ test("el resumen cuenta críticos, KEV y sospechosos", () => {
 });
 
 test("solo se enlazan URLs http(s)", () => {
-  assert.equal(safeHref("https://secintel-feeds.net/vuln/CVE-2026-2290"), "https://secintel-feeds.net/vuln/CVE-2026-2290");
+  assert.equal(
+    safeHref("https://secintel-feeds.net/vuln/CVE-2026-2290"),
+    "https://secintel-feeds.net/vuln/CVE-2026-2290",
+  );
   assert.equal(safeHref("javascript:alert(1)"), null);
   assert.equal(safeHref("data:text/html,hola"), null);
   assert.equal(safeHref(null), null);
