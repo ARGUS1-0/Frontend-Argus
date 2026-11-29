@@ -24,6 +24,7 @@ import {
 } from "@/modules/vulnerabilities/presentation/store/filters.slice";
 
 import { VulnerabilityFilters } from "@/modules/vulnerabilities/presentation/components/VulnerabilityFilters";
+import { AgentAnalysisPanel } from "@/modules/vulnerabilities/presentation/components/AgentAnalysisPanel";
 import { VulnerabilityTable } from "@/modules/vulnerabilities/presentation/components/VulnerabilityTable";
 import { MitigationPanel } from "@/modules/vulnerabilities/presentation/components/MitigationPanel";
 import { NessusUpload } from "@/modules/vulnerabilities/presentation/components/NessusUpload";
@@ -268,11 +269,17 @@ export function DashboardView({
           description="Elige un hallazgo de la tabla para ver su análisis, las acciones sugeridas y cambiar su estado."
         >
           <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.6fr)_minmax(320px,1fr)]">
-            <VulnerabilityTable
-              items={data.visible}
-              selectedId={selected?.id}
-              onSelect={setSelectedId}
-            />
+            <div className="min-w-0 space-y-5">
+              <VulnerabilityTable
+                items={data.visible}
+                selectedId={selected?.id}
+                onSelect={setSelectedId}
+              />
+              <AgentAnalysisPanel
+                items={data.visible}
+                onSelect={setSelectedId}
+              />
+            </div>
 
             <div className="xl:sticky xl:top-6">
               <MitigationPanel
